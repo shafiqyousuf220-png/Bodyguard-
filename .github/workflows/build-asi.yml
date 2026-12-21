@@ -1,0 +1,30 @@
+name: build-asi
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build ScriptHookV import lib
+        shell: cmd
+        run: lib /nologo /def:ScriptHookV.def /out:ScriptHookV.lib /machine:x64
+
+      - name: Compile ASI
+        shell: cmd
+        run: cl /nologo /LD /MT /O2 /DNDEBUG BodyguardSquad.cpp ScriptHookV.lib /Fe:BodyguardSquad.asi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BodyguardSquad-asi
+          path: BodyguardSquad.asi
