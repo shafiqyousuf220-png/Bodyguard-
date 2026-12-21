@@ -1,7 +1,9 @@
 // file: BodyguardSquad.cpp
-// target: GTA V iOS Port (ScriptHookV ASI x64) — v30.1
-// FIX: added N_SET_ENTITY_HEADING declaration (C2065 build fix)
-// Manual combat brain, 8 guards, 3 guards in player car, remaining in nearest car with escort drive.
+// target: GTA V iOS Port (ScriptHookV ASI x64) — v31
+// FIX 1: fixed seat array for player's car (3 guards max) — no GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS
+// FIX 2: GET_PED_NEARBY_PEDS restored to 4 args; added player-firing aggro (IS_PED_SHOOTING + forward cone)
+// FIX 3: guards in player's car keep CanLeaveVehicle=false (stay inside + drive-by); exits toggled on foot
+// 8 bodyguards, carbine+SMG, infinite ammo, accuracy 100, manual combat brain (no group override)
 
 #include <windows.h>
 #include <stdint.h>
@@ -112,7 +114,6 @@ static const UINT64 N_SET_PED_SEEING_RANGE               = 0xF29CF591C4BF6CEEULL
 static const UINT64 N_SET_PED_HEARING_RANGE              = 0x33A8F7F7D5F7F33CULL;
 static const UINT64 N_SET_PED_FLEE_ATTRIBUTES            = 0x80054D7FCC70EEC6ULL;
 static const UINT64 N_SET_PED_SHOOT_RATE                 = 0x614DA022990752DCULL;
-static const UINT64 N_GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS = 0xA7C4F2C6E744A550ULL;
 static const UINT64 N_SET_VEHICLE_ON_GROUND_PROPERLY     = 0x49733E92263139D1ULL;
 
 static const int GUARD_COUNT = 8;
@@ -121,8 +122,8 @@ static const float GUARD_OFFSETS[GUARD_COUNT][2] = {
     { 0.0f, -3.0f }, { -2.0f, -2.0f }, { -3.0f, 0.0f }, { -2.0f,  2.0f }
 };
 
-static const uint32_t WPN_CARBINE = 0x83BF0278u; // WEAPON_CARBINERIFLE
-static const uint32_t WPN_SMG     = 0x2BE6766Bu; // WEAPON_SMG
+static const uint32_t WPN_CARBINE = 0x83BF0278u;
+static const uint32_t WPN_SMG     = 0x2BE6766Bu;
 
 static int g_guards[GUARD_COUNT];
 static int g_guardCount = 0;
@@ -272,7 +273,7 @@ static void SetupFriendlyGuard(int ped, int slot) {
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 0, true);
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 1, true);
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 2, true);
-    invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 3, true);
+    invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 3, true);   // CanLeaveVehicle; toggled per-frame
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 4, true);
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 5, true);
     invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, ped, 20, true);
@@ -324,9 +325,13 @@ static void EngageEnemies(int player, int playerIdx, int now) {
 
     int aimedEntity = 0;
     bool aimingAt = invoke<bool>(N_GET_ENTITY_PLAYER_IS_FREE_AIMING_AT, playerIdx, &aimedEntity);
+    bool playerShooting = invoke<bool>(N_IS_PED_SHOOTING, player);
+    float pHeading = invoke<float>(N_GET_ENTITY_HEADING, player);
+    float pRad = pHeading * 0.0174532925f;
+    float pfx = -sinf(pRad), pfy = cosf(pRad);
 
     for (int z = 0; z < 2048; ++z) g_nearby[z] = 0;
-    int count = invoke<int>(N_GET_PED_NEARBY_PEDS, player, g_nearby, -1);
+    int count = invoke<int>(N_GET_PED_NEARBY_PEDS, player, g_nearby, -1, 0);
     if (count <= 0) return;
 
     int maxIter = count * 2;
@@ -382,6 +387,16 @@ static void EngageEnemies(int player, int playerIdx, int now) {
         }
 
         if (!hostile && aimingAt && aimedEntity == ped) hostile = true;
+
+        if (!hostile && playerShooting) {
+            Vector3 epos = invoke<Vector3>(N_GET_ENTITY_COORDS, ped, true);
+            float dx = epos.x - ppos.x, dy = epos.y - ppos.y;
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len > 0.1f && len < 60.0f) {
+                float dot = (dx * pfx + dy * pfy) / len;
+                if (dot > 0.2f) hostile = true;
+            }
+        }
 
         if (!hostile && invoke<bool>(N_IS_PED_SHOOTING, ped)) {
             Vector3 epos = invoke<Vector3>(N_GET_ENTITY_COORDS, ped, true);
@@ -440,13 +455,12 @@ static void ClearNpcFromVehicle(int v) {
 }
 
 static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
-    int maxPass = invoke<int>(N_GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, playerVeh);
-    if (maxPass > 3) maxPass = 3;
-    if (maxPass < 0) maxPass = 0;
-
-    for (int seat = 0; seat < maxPass; ++seat) {
+    // 1) Player's car: fixed seats 0,1,2 (max 3 guards)
+    int pSeats[3] = { 0, 1, 2 };
+    for (int si = 0; si < 3; ++si) {
+        int seat = pSeats[si];
         int occ = invoke<int>(N_GET_PED_IN_VEHICLE_SEAT, playerVeh, seat);
-        if (occ != 0 && invoke<bool>(N_DOES_ENTITY_EXIST, occ)) continue;
+        if (occ != 0) continue;
 
         for (int gi = 0; gi < g_guardCount; ++gi) {
             int g = g_guards[gi];
@@ -464,6 +478,7 @@ static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
         }
     }
 
+    // 2) Remaining guards not in any vehicle
     int remaining = 0;
     for (int gi = 0; gi < g_guardCount; ++gi) {
         int g = g_guards[gi];
@@ -473,6 +488,7 @@ static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
     }
     if (remaining == 0) return;
 
+    // 3) Find / validate existing escort car
     bool valid = (g_escortCar != 0 && g_escortCar != playerVeh &&
                   invoke<bool>(N_DOES_ENTITY_EXIST, g_escortCar));
     if (!valid) {
@@ -486,11 +502,12 @@ static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
     }
     if (g_escortCar == 0 || !invoke<bool>(N_DOES_ENTITY_EXIST, g_escortCar)) return;
 
+    // 4) Seat remaining guards in escort car: driver(-1) + up to 4 passengers
     int eSeats[5] = { -1, 0, 1, 2, 3 };
     for (int s = 0; s < 5; ++s) {
         int seat = eSeats[s];
         int occ = invoke<int>(N_GET_PED_IN_VEHICLE_SEAT, g_escortCar, seat);
-        if (occ != 0 && invoke<bool>(N_DOES_ENTITY_EXIST, occ)) continue;
+        if (occ != 0) continue;
 
         for (int gi = 0; gi < g_guardCount; ++gi) {
             int g = g_guards[gi];
@@ -509,6 +526,7 @@ static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
         }
     }
 
+    // 5) Escort driver AI
     if (g_escortDriver == 0) {
         int drv = invoke<int>(N_GET_PED_IN_VEHICLE_SEAT, g_escortCar, -1);
         if (drv != 0 && isGuard(drv)) g_escortDriver = drv;
@@ -518,6 +536,20 @@ static void SeatGuardsIntoVehicles(int player, int playerVeh, int now) {
             g_lastEscortDrive = now;
             invokeVoid(N_TASK_VEHICLE_ESCORT, g_escortDriver, g_escortCar, playerVeh,
                 -1, 22.0f, 786603, 15.0f, 0);
+        }
+    }
+
+    // 6) Toggle CanLeaveVehicle based on who's in player's car (stay in + drive-by)
+    for (int gi = 0; gi < g_guardCount; ++gi) {
+        int g = g_guards[gi];
+        if (g == 0 || !invoke<bool>(N_DOES_ENTITY_EXIST, g)) continue;
+        bool inAny = invoke<bool>(N_IS_PED_IN_ANY_VEHICLE, g, false);
+        if (inAny) {
+            int gv = invoke<int>(N_GET_VEHICLE_PED_IS_IN, g, false);
+            if (gv == playerVeh) invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, g, 3, false);
+            else invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, g, 3, true);
+        } else {
+            invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, g, 3, true);
         }
     }
 }
@@ -562,6 +594,8 @@ static void HandleFollowAndVehicles(int player, int now) {
                 int g = g_guards[i];
                 if (g == 0 || !invoke<bool>(N_DOES_ENTITY_EXIST, g)) continue;
                 if (invoke<bool>(N_IS_PED_DEAD_OR_DYING, g, true)) continue;
+
+                invokeVoid(N_SET_PED_COMBAT_ATTRIBUTES, g, 3, true);
 
                 if (invoke<bool>(N_IS_PED_IN_ANY_VEHICLE, g, false)) {
                     int v = invoke<int>(N_GET_VEHICLE_PED_IS_IN, g, false);
@@ -628,7 +662,7 @@ static void DrawUI() {
     status[idx++] = 'G'; status[idx++] = ':';
     status[idx++] = (char)('0' + (g_guardCount % 10));
     status[idx++] = '/'; status[idx++] = '8';
-    status[idx++] = ' '; status[idx++] = 'v'; status[idx++] = '3'; status[idx++] = '0';
+    status[idx++] = ' '; status[idx++] = 'v'; status[idx++] = '3'; status[idx++] = '1';
     status[idx++] = ' '; status[idx++] = '[';
     status[idx++] = 'F'; status[idx++] = '5'; status[idx++] = '/';
     status[idx++] = 'Y'; status[idx++] = ']';
